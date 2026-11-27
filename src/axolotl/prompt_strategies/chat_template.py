@@ -935,6 +935,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         reasoning_only: bool,
         tools: list[dict] | None,
         locator: tuple[str, list[int], list[int]],
+        allow_empty: bool = False,
     ) -> tuple[int, int] | None:
         """Locate a turn by diffing the real render against placeholder renders.
 
@@ -961,13 +962,18 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
             )
             if not dummy_text:
                 return None
-            spans.append(self._diff_char_span(full_text, dummy_text))
+            span = self._diff_char_span(full_text, dummy_text)
+            if allow_empty and span[0] == span[1]:
+                # An omitted turn must not borrow the next turn's end token.
+                if dummy_text != full_text[: span[0]] + sentinel + full_text[span[0] :]:
+                    return -1, -1
+            spans.append(span)
 
         # The template is identical on both sides, so a span can only come out too
         # small; the widest across edge-disjoint sentinels is the true one.
         char_start = min(start for start, _ in spans)
         char_end = max(end for _, end in spans)
-        if char_end <= char_start:
+        if char_end <= char_start and not allow_empty:
             return -1, -1
 
         # BPE can split one char across tokens sharing an offset, so the exclusive
@@ -1128,10 +1134,25 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         ):
             return -1, -1
 
+        turn = turns[turn_idx]
+        text = turn.get("content")
+        allow_empty = (
+            isinstance(text, str)
+            and len(text) == 0
+            and turn.get("role") == "assistant"
+            and not reasoning_only
+            and not (turn.keys() - {"role", "content", "training", "training_detail"})
+        )
         span = None
         if locator is not None:
             span = self._find_turn_from_text(
-                turns, turn_idx, content_only, reasoning_only, tools, locator
+                turns,
+                turn_idx,
+                content_only,
+                reasoning_only,
+                tools,
+                locator,
+                allow_empty=allow_empty,
             )
         if span is None:
             span = self._render_dummy(
@@ -1156,7 +1177,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
             )
             return -1, -1
 
-        if end_idx == start_idx:
+        if end_idx == start_idx and not allow_empty:
             LOG.warning(
                 f"Content end boundary is the same as start boundary for turn {turn_idx}. This is likely an empty turn."
             )
